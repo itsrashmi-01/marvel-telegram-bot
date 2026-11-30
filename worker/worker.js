@@ -31,9 +31,8 @@ function parseFiles(movieData) {
       .map((f, idx) => {
         const mfLink = String(f.mediafire_link || f.direct_link || f.url || f.link || "").trim();
         const tgLink = String(f.telegram_link || f.tg_link || f.bot_link || "").trim();
-        const hasTgFile = Boolean(f.file_id || f.msg_id);
         const hasDirect = Boolean(mfLink);
-        const hasTelegram = Boolean(tgLink || hasTgFile);
+        const hasTelegram = Boolean(tgLink);
 
         return {
           index: idx,
@@ -58,22 +57,19 @@ function parseFiles(movieData) {
     let mfLink = "";
     let tgLink = "";
     let rawSize = "";
-    let hasTgFile = false;
 
     if (typeof entry === "object") {
       mfLink = String(entry.mediafire_link || entry.direct_link || entry.url || "").trim();
       tgLink = String(entry.telegram_link || entry.tg_link || "").trim();
       rawSize = entry.size || entry.file_size || movieData[`size_${qKey}`] || "";
-      hasTgFile = Boolean(entry.file_id || entry.msg_id);
     } else if (typeof entry === "string") {
       mfLink = entry.trim();
       tgLink = String(movieData[`tg_${qKey}`] || "").trim();
       rawSize = movieData[`size_${qKey}`] || movieData.size || "";
-      hasTgFile = Boolean(tgLink);
     }
 
     const hasDirect = Boolean(mfLink);
-    const hasTelegram = Boolean(tgLink || hasTgFile);
+    const hasTelegram = Boolean(tgLink);
 
     if (hasDirect || hasTelegram) {
       extracted.push({
@@ -93,11 +89,12 @@ function parseFiles(movieData) {
 }
 
 async function resolveMediaFireDirectUrl(rawUrl) {
-  if (!rawUrl || !rawUrl.includes("mediafire.com")) {
-    return rawUrl;
+  const cleanUrl = String(rawUrl || "").trim();
+  if (!cleanUrl || !/mediafire\.com/i.test(cleanUrl)) {
+    return cleanUrl;
   }
   try {
-    const res = await fetch(rawUrl, {
+    const res = await fetch(cleanUrl, {
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
       }
@@ -106,9 +103,12 @@ async function resolveMediaFireDirectUrl(rawUrl) {
     const match =
       html.match(/href="(https?:\/\/download\d+\.mediafire\.com\/[^"]+)"/i) ||
       html.match(/id="downloadButton"[^>]*href="([^"]+)"/i);
-    return match ? match[1] : rawUrl;
+    if (match && match[1]) {
+      return match[1].replace(/&amp;/g, "&").trim();
+    }
+    return cleanUrl;
   } catch (err) {
-    return rawUrl;
+    return cleanUrl;
   }
 }
 
@@ -174,12 +174,43 @@ async function handleGetProducts(env, corsHeaders) {
   });
 }
 
+function isOriginAllowed(originHeader, allowedDomain) {
+  const cleanAllowed = String(allowedDomain || "").trim().toLowerCase();
+  if (!cleanAllowed) return true;
+  const cleanOrigin = String(originHeader || "").trim().toLowerCase();
+  if (!cleanOrigin) return false;
+  try {
+    const parsed = new URL(cleanOrigin);
+    return parsed.hostname === cleanAllowed || parsed.hostname.endsWith(`.${cleanAllowed}`);
+  } catch (_) {
+    return cleanOrigin.includes(cleanAllowed);
+  }
+}
+
+function findMatchingFile(parsedFiles, quality, fileIndex) {
+  const targetQuality = String(quality || "").trim().toLowerCase();
+  const idxNum = Number(fileIndex);
+
+  if (Number.isInteger(idxNum) && idxNum >= 0 && idxNum < parsedFiles.length) {
+    const candidate = parsedFiles[idxNum];
+    if (!targetQuality || candidate.quality.toLowerCase() === targetQuality) {
+      return candidate;
+    }
+  }
+
+  if (targetQuality) {
+    return parsedFiles.find(f => f.quality.toLowerCase() === targetQuality) || null;
+  }
+
+  return parsedFiles[0] || null;
+}
+
 export default {
   async fetch(request, env, ctx) {
     const origin = request.headers.get("Origin") || request.headers.get("Referer") || "";
     const allowedDomain = env.ALLOWED_DOMAIN || "";
 
-    if (allowedDomain && !origin.includes(allowedDomain)) {
+    if (!isOriginAllowed(origin, allowedDomain)) {
       return new Response(JSON.stringify({ error: "Forbidden: Unauthorized Origin" }), {
         status: 403,
         headers: { "Content-Type": "application/json" }
@@ -203,7 +234,7 @@ export default {
 
     try {
       const body = await request.json();
-      const { id, t, hash, action, quality, type } = body;
+      const { id, t, hash, action, quality, file_index, type } = body;
 
       if (String(action || "").trim() === "get_products") {
         return await handleGetProducts(env, corsHeaders);
@@ -216,8 +247,9 @@ export default {
         });
       }
 
+      const exp = Number(t);
       const currentTime = Math.floor(Date.now() / 1000);
-      if (currentTime > parseInt(t, 10)) {
+      if (!Number.isFinite(exp) || currentTime > exp) {
         return new Response(JSON.stringify({ error: "Link Expired. Please request a new link from the bot." }), {
           status: 401,
           headers: { "Content-Type": "application/json", ...corsHeaders }
@@ -297,8 +329,7 @@ export default {
           });
         }
 
-        const targetQuality = String(quality || "").trim().toLowerCase();
-        const file = parsedFiles.find(f => f.quality.toLowerCase() === targetQuality);
+        const file = findMatchingFile(parsedFiles, quality, file_index);
         if (!file) {
           return new Response(JSON.stringify({ error: "Requested quality not found." }), {
             status: 404,
