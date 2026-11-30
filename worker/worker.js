@@ -138,7 +138,7 @@ function groupByCategory(items) {
   return {
     categoryList: Array.from(map.keys()),
     categories,
-    products: categories.flatMap((c) => c.items)
+    products: categories.flatMap(c => c.items)
   };
 }
 
@@ -187,24 +187,6 @@ function isOriginAllowed(originHeader, allowedDomain) {
   }
 }
 
-function findMatchingFile(parsedFiles, quality, fileIndex) {
-  const targetQuality = String(quality || "").trim().toLowerCase();
-  const idxNum = Number(fileIndex);
-
-  if (Number.isInteger(idxNum) && idxNum >= 0 && idxNum < parsedFiles.length) {
-    const candidate = parsedFiles[idxNum];
-    if (!targetQuality || candidate.quality.toLowerCase() === targetQuality) {
-      return candidate;
-    }
-  }
-
-  if (targetQuality) {
-    return parsedFiles.find(f => f.quality.toLowerCase() === targetQuality) || null;
-  }
-
-  return parsedFiles[0] || null;
-}
-
 export default {
   async fetch(request, env, ctx) {
     const origin = request.headers.get("Origin") || request.headers.get("Referer") || "";
@@ -220,7 +202,7 @@ export default {
     const corsHeaders = {
       "Access-Control-Allow-Origin": origin || "*",
       "Access-Control-Allow-Methods": "POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type",
+      "Access-Control-Allow-Headers": "Content-Type"
     };
 
     if (request.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
@@ -234,7 +216,7 @@ export default {
 
     try {
       const body = await request.json();
-      const { id, t, hash, action, quality, file_index, type } = body;
+      const { id, t, hash, action, quality, type } = body;
 
       if (String(action || "").trim() === "get_products") {
         return await handleGetProducts(env, corsHeaders);
@@ -329,7 +311,8 @@ export default {
           });
         }
 
-        const file = findMatchingFile(parsedFiles, quality, file_index);
+        const targetQuality = String(quality || "").trim().toLowerCase();
+        const file = parsedFiles.find(f => f.quality.toLowerCase() === targetQuality);
         if (!file) {
           return new Response(JSON.stringify({ error: "Requested quality not found." }), {
             status: 404,
