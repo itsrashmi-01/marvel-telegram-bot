@@ -1,8 +1,11 @@
+import aiohttp
 from hydrogram import Client, filters
-from hydrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from hydrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from hydrogram.errors import MessageNotModified
 from pymongo import UpdateOne
 from config import Config
-from database import movies_col
+from database import movies_col, fetch_tmdb_meta, build_movie_doc
+from template import to_small_caps
 
 # --- RAW MARVEL LIST WITH SAGA LABELS & SAGA RANKS ---
 RAW_MARVEL_LIST = [
@@ -116,169 +119,183 @@ def _normalize_list_ranks(raw_list: list) -> list:
     return normalized
 
 
+def get_marvel_list() -> list:
+    """Returns RAW_MARVEL_LIST with sequentially normalized order and saga_rank."""
+    return _normalize_list_ranks(RAW_MARVEL_LIST)
+
+
 async def sync_watch_order_to_db(remove_unlisted: bool = True) -> dict:
     """
     Syncs RAW_MARVEL_LIST positions to MongoDB without losing uploaded files/metadata.
-    Matches existing documents by `title` first, or falls back to `watch_order`.
-    Optionally deletes stale documents not present in RAW_MARVEL_LIST.
+    Matches existing documents by `title` so inserting or reordering items never overwrites
+    another movie's files, fetches TMDB metadata for newly added titles, and optionally
+    deletes stale documents not present in RAW_MARVEL_LIST.
     """
-    synced_items = _normalize_list_ranks(RAW_MARVEL_LIST)
-    valid_titles = [item["title"] for item in synced_items]
+    synced_items = get_marvel_list()
+    valid_titles = {item["title"] for item in synced_items}
     total_count = len(synced_items)
 
-    operations = []
-    inserted_count = 0
-    updated_count = 0
+    existing_docs = await movies_col.find().to_list(length=1000)
+    by_title = {}
+    stale_ids = []
+
+    for doc in existing_docs:
+        title = doc.get("title")
+        if title not in valid_titles:
+            stale_ids.append(doc["_id"])
+            continue
+        if title in by_title:
+            # Prefer keeping whichever duplicate has uploaded files
+            prev = by_title[title]
+            if not prev.get("files") and doc.get("files"):
+                stale_ids.append(prev["_id"])
+                by_title[title] = doc
+            else:
+                stale_ids.append(doc["_id"])
+        else:
+            by_title[title] = doc
+
     removed_count = 0
+    if remove_unlisted and stale_ids:
+        delete_result = await movies_col.delete_many({"_id": {"$in": stale_ids}})
+        removed_count = getattr(delete_result, "deleted_count", 0) or 0
+
+    update_ops = []
+    new_items = []
 
     for item in synced_items:
-        existing_by_title = await movies_col.find_one({"title": item["title"]})
-        if existing_by_title:
-            operations.append(
-                UpdateOne(
-                    {"_id": existing_by_title["_id"]},
-                    {
-                        "$set": {
-                            "watch_order": item["order"],
-                            "saga_rank": item["saga_rank"],
-                            "saga": item["saga"],
-                            "title": item["title"]
-                        }
-                    }
-                )
-            )
-            updated_count += 1
-        else:
-            # Reuse a placeholder slot if one exists at this watch_order without a valid title
-            placeholder = await movies_col.find_one({"watch_order": item["order"]})
-            if placeholder:
-                operations.append(
+        existing = by_title.get(item["title"])
+        if existing:
+            if (
+                existing.get("watch_order") != item["order"]
+                or existing.get("saga_rank") != item["saga_rank"]
+                or existing.get("saga") != item["saga"]
+            ):
+                update_ops.append(
                     UpdateOne(
-                        {"_id": placeholder["_id"]},
+                        {"_id": existing["_id"]},
                         {
                             "$set": {
                                 "watch_order": item["order"],
                                 "saga_rank": item["saga_rank"],
                                 "saga": item["saga"],
-                                "title": item["title"]
-                            }
-                        }
-                    )
-                )
-                updated_count += 1
-            else:
-                operations.append(
-                    UpdateOne(
-                        {"watch_order": item["order"]},
-                        {
-                            "$set": {
-                                "watch_order": item["order"],
-                                "saga_rank": item["saga_rank"],
-                                "saga": item["saga"],
-                                "title": item["title"]
-                            },
-                            "$setOnInsert": {
-                                "files": [],
-                                "audio": "Pending...",
-                                "release": "N/A"
+                                "title": item["title"],
                             }
                         },
-                        upsert=True
                     )
                 )
-                inserted_count += 1
+        else:
+            new_items.append(item)
 
-    if operations:
-        await movies_col.bulk_write(operations, ordered=False)
+    if update_ops:
+        await movies_col.bulk_write(update_ops, ordered=False)
 
-    if remove_unlisted:
-        delete_result = await movies_col.delete_many({
-            "$or": [
-                {"title": {"$nin": valid_titles}},
-                {"watch_order": {"$gt": total_count}}
-            ]
-        })
-        removed_count = getattr(delete_result, "deleted_count", 0) or 0
+    if new_items:
+        new_docs = []
+        async with aiohttp.ClientSession() as session:
+            for item in new_items:
+                tmdb_data = await fetch_tmdb_meta(session, item["title"])
+                new_docs.append(build_movie_doc(item, tmdb_data))
+        await movies_col.insert_many(new_docs)
 
     return {
         "total": total_count,
-        "updated": updated_count,
-        "upserted": inserted_count,
-        "removed": removed_count
+        "updated": len(update_ops),
+        "upserted": len(new_items),
+        "removed": removed_count,
     }
-
-
-@Client.on_message(filters.command("sync_order") & filters.private)
-async def sync_order_command(client: Client, message: Message):
-    if hasattr(Config, "ADMIN_ID") and message.from_user.id != Config.ADMIN_ID:
-        return
-    wait_msg = await message.reply_text("🔄 Syncing watch order numbers with MongoDB...")
-    stats = await sync_watch_order_to_db(remove_unlisted=True)
-    await wait_msg.edit_text(
-        f"✅ **Watch Order Synced!**\n\n"
-        f"• Total Titles: `{stats['total']}`\n"
-        f"• Updated Existing: `{stats['updated']}`\n"
-        f"• Added / Upserted: `{stats['upserted']}`\n"
-        f"• Removed Stale: `{stats['removed']}`"
-    )
 
 
 @Client.on_callback_query(filters.regex("^sync_watch_order$"))
 async def sync_order_callback(client: Client, query: CallbackQuery):
-    if hasattr(Config, "ADMIN_ID") and query.from_user.id != Config.ADMIN_ID:
+    if hasattr(Config, "ADMIN_ID") and Config.ADMIN_ID and query.from_user.id != Config.ADMIN_ID:
         return
     await query.answer("Syncing watch order...", show_alert=False)
+    try:
+        await query.message.edit_text("<blockquote>🔄 <b>sʏɴᴄɪɴɢ ᴡᴀᴛᴄʜ ᴏʀᴅᴇʀ ᴡɪᴛʜ ᴍᴏɴɢᴏᴅʙ...</b></blockquote>")
+    except MessageNotModified:
+        pass
+
     stats = await sync_watch_order_to_db(remove_unlisted=True)
-    await query.message.reply_text(
-        f"✅ **Watch Order Synced!** (`{stats['total']}` titles synced, `{stats['removed']}` stale removed)"
-    )
+    buttons = InlineKeyboardMarkup([
+        [InlineKeyboardButton(to_small_caps("🔄 sʏɴᴄ ᴀɢᴀɪɴ"), callback_data="sync_watch_order")],
+        [InlineKeyboardButton(to_small_caps("📋 ᴡᴀᴛᴄʜ ᴏʀᴅᴇʀ ʟɪsᴛ"), callback_data="view_movie_list")],
+        [InlineKeyboardButton(to_small_caps("🔙 ʙᴀᴄᴋ ᴛᴏ sᴇᴛᴛɪɴɢs"), callback_data="settings_menu")],
+    ])
+    try:
+        await query.message.edit_text(
+            f"<blockquote>✅ <b>ᴡᴀᴛᴄʜ ᴏʀᴅᴇʀ sʏɴᴄᴇᴅ!</b>\n\n"
+            f"• Total Titles: <code>{stats['total']}</code>\n"
+            f"• Updated Existing: <code>{stats['updated']}</code>\n"
+            f"• Added / Upserted: <code>{stats['upserted']}</code>\n"
+            f"• Removed Stale: <code>{stats['removed']}</code></blockquote>",
+            reply_markup=buttons,
+        )
+    except MessageNotModified:
+        pass
 
 
-@Client.on_message(filters.command("list") & filters.private)
-async def list_movies(client: Client, message: Message):
-    status_msg = await message.reply_text("⏳ Syncing & checking upload status from MongoDB...")
+@Client.on_callback_query(filters.regex("^view_movie_list$"))
+async def view_movie_list_callback(client: Client, query: CallbackQuery):
+    if hasattr(Config, "ADMIN_ID") and Config.ADMIN_ID and query.from_user.id != Config.ADMIN_ID:
+        return
+    await query.answer("Checking watch order...", show_alert=False)
+    try:
+        await query.message.edit_text("<blockquote>⏳ <b>sʏɴᴄɪɴɢ & ᴄʜᴇᴄᴋɪɴɢ ᴜᴘʟᴏᴀᴅ sᴛᴀᴛᴜs...</b></blockquote>")
+    except MessageNotModified:
+        pass
 
-    # Automatically keep DB watch_order numbers aligned with RAW_MARVEL_LIST
     await sync_watch_order_to_db(remove_unlisted=True)
+    synced_items = get_marvel_list()
 
-    synced_items = _normalize_list_ranks(RAW_MARVEL_LIST)
-
-    # Query uploaded items
     uploaded_movies = await movies_col.find(
         {"files": {"$exists": True, "$not": {"$size": 0}}},
-        {"watch_order": 1, "title": 1}
-    ).to_list(length=300)
+        {"watch_order": 1, "title": 1},
+    ).to_list(length=1000)
 
     uploaded_orders = {doc.get("watch_order") for doc in uploaded_movies if doc.get("watch_order") is not None}
     uploaded_titles = {doc.get("title") for doc in uploaded_movies if doc.get("title")}
 
-    output = "🎬 **MARVEL COMPLETE WATCH ORDER**\n"
-    output += "✔ = Available | ✘ = Pending Upload\n\n"
+    output_lines = [
+        "🎬 <b>MARVEL COMPLETE WATCH ORDER</b>",
+        "✔ = Available | ✘ = Pending Upload",
+    ]
 
     current_saga = ""
     for item in synced_items:
         if item["saga"] != current_saga:
             current_saga = item["saga"]
-            output += f"\n📂 **{current_saga.upper()}**\n"
+            output_lines.append(f"\n📂 <b>{current_saga.upper()}</b>")
 
-        order = item["order"]
-        saga_rank = item["saga_rank"]
-        title = item["title"]
-
-        is_available = (order in uploaded_orders) or (title in uploaded_titles)
+        is_available = (item["order"] in uploaded_orders) or (item["title"] in uploaded_titles)
         mark = "✔" if is_available else "✘"
-        output += f"{mark} `{saga_rank}.` {title}\n"
+        output_lines.append(f"{mark} <code>{item['saga_rank']}.</code> {item['title']}")
 
-    await status_msg.delete()
-
-    sync_btn = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔄 Sync Watch Order Now", callback_data="sync_watch_order")]
+    nav_buttons = InlineKeyboardMarkup([
+        [InlineKeyboardButton(to_small_caps("🔄 sʏɴᴄ ᴡᴀᴛᴄʜ ᴏʀᴅᴇʀ"), callback_data="sync_watch_order")],
+        [InlineKeyboardButton(to_small_caps("🔙 ʙᴀᴄᴋ ᴛᴏ sᴇᴛᴛɪɴɢs"), callback_data="settings_menu")],
     ])
 
+    output = "\n".join(output_lines)
     if len(output) > 4096:
-        chunks = [output[i:i + 4000] for i in range(0, len(output), 4000)]
+        await query.message.delete()
+        chunks = []
+        current_chunk = ""
+        for line in output_lines:
+            candidate = f"{current_chunk}\n{line}" if current_chunk else line
+            if len(candidate) > 4000:
+                chunks.append(current_chunk)
+                current_chunk = line
+            else:
+                current_chunk = candidate
+        if current_chunk:
+            chunks.append(current_chunk)
+
         for idx, chunk in enumerate(chunks):
-            reply_markup = sync_btn if idx == len(chunks) - 1 else None
-            await message.reply_text(chunk, reply_markup=reply_markup)
+            reply_markup = nav_buttons if idx == len(chunks) - 1 else None
+            await client.send_message(query.message.chat.id, chunk, reply_markup=reply_markup)
     else:
-        await message.reply_text(output, reply_markup=sync_btn)
+        try:
+            await query.message.edit_text(output, reply_markup=nav_buttons)
+        except MessageNotModified:
+            pass
