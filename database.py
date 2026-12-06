@@ -47,6 +47,23 @@ async def fetch_tmdb_meta(session: aiohttp.ClientSession, title: str):
         print(f"TMDB Fetch Error for {title}: {e}")
     return {}
 
+def build_movie_doc(item: dict, tmdb_data: dict = None) -> dict:
+    """Builds a standard movie document schema for MongoDB insertion."""
+    tmdb_data = tmdb_data or {}
+    return {
+        "watch_order": item["order"],
+        "title": item["title"],
+        "release": "",
+        "saga_rank": item.get("saga_rank", 0),
+        "saga": item.get("saga", "Marvel Universe"),
+        "audio": "Pending...",
+        "release_year": tmdb_data.get("release_year", "N/A"),
+        "genres": tmdb_data.get("genres", ["Action", "Sci-Fi", "Adventure"]),
+        "images": tmdb_data.get("images", {"poster_url": "", "backdrop_url": ""}),
+        "status": "Pending",
+        "files": []
+    }
+
 async def init_marvel_list(marvel_data: list):
     inserted = 0
     async with aiohttp.ClientSession() as session:
@@ -54,20 +71,7 @@ async def init_marvel_list(marvel_data: list):
             existing = await movies_col.find_one({"watch_order": item["order"]})
             if not existing:
                 tmdb_data = await fetch_tmdb_meta(session, item["title"])
-                
-                doc = {
-                    "watch_order": item["order"],
-                    "title": item["title"],
-                    "release": "",
-                    "saga_rank": item.get("saga_rank", 0),
-                    "saga": item.get("saga", "Marvel Universe"),
-                    "audio": "Pending...",
-                    "release_year": tmdb_data.get("release_year", "N/A"),
-                    "genres": tmdb_data.get("genres", ["Action", "Sci-Fi", "Adventure"]),
-                    "images": tmdb_data.get("images", {"poster_url": "", "backdrop_url": ""}),
-                    "status": "Pending",
-                    "files": []
-                }
+                doc = build_movie_doc(item, tmdb_data)
                 await movies_col.insert_one(doc)
                 inserted += 1
     return inserted
