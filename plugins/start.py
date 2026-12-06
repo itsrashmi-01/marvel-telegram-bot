@@ -2,7 +2,7 @@ from hydrogram import Client, filters
 from hydrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 from hydrogram.errors import MessageNotModified
 from config import Config
-from plugins.list import RAW_MARVEL_LIST
+from plugins.list import get_marvel_list
 from database import (
     movies_col,
     get_target_channels,
@@ -92,8 +92,15 @@ async def return_main_menu(client: Client, query: CallbackQuery):
 async def settings_menu_handler(client: Client, query: CallbackQuery):
     if not _is_admin(query.from_user):
         return
-    buttons = [[InlineKeyboardButton(to_small_caps("🔙 ʙᴀᴄᴋ ᴛᴏ ᴍᴀɪɴ ᴍᴇɴᴜ"), callback_data="main_menu")]]
-    text = "<blockquote>⚙️ <b>sᴇᴛᴛɪɴɢs</b>\n\nғᴜᴛᴜʀᴇ ᴄᴏɴғɪɢᴜʀᴀᴛɪᴏɴs ᴀɴᴅ ᴏᴘᴛɪᴏɴs ᴡɪʟʟ ᴀᴘᴘᴇᴀʀ ʜᴇʀᴇ.</blockquote>"
+    buttons = [
+        [InlineKeyboardButton(to_small_caps("🔄 sʏɴᴄ ᴡᴀᴛᴄʜ ᴏʀᴅᴇʀ"), callback_data="sync_watch_order")],
+        [InlineKeyboardButton(to_small_caps("📋 ᴡᴀᴛᴄʜ ᴏʀᴅᴇʀ ʟɪsᴛ"), callback_data="view_movie_list")],
+        [InlineKeyboardButton(to_small_caps("🔙 ʙᴀᴄᴋ ᴛᴏ ᴍᴀɪɴ ᴍᴇɴᴜ"), callback_data="main_menu")],
+    ]
+    text = (
+        "<blockquote>⚙️ <b>sᴇᴛᴛɪɴɢs</b>\n\n"
+        "ᴍᴀɴᴀɢᴇ ʏᴏᴜʀ ᴍᴀʀᴠᴇʟ ᴡᴀᴛᴄʜ ᴏʀᴅᴇʀ ᴀɴᴅ ᴅᴀᴛᴀʙᴀsᴇ sʏɴᴄ ʙᴇʟᴏᴡ.</blockquote>"
+    )
     try:
         await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(buttons))
     except MessageNotModified:
@@ -129,7 +136,7 @@ async def saga_pagination(client: Client, query: CallbackQuery):
     page = int(query.data.split("_")[2])
     full_saga_name = SAGA_CATEGORIES.get(code)
 
-    saga_movies = [m for m in RAW_MARVEL_LIST if m["saga"] == full_saga_name]
+    saga_movies = [m for m in get_marvel_list() if m["saga"] == full_saga_name]
     uploaded_docs = await movies_col.find(
         {"saga": full_saga_name, "files": {"$exists": True, "$not": {"$size": 0}}},
         {"watch_order": 1},
@@ -176,7 +183,7 @@ async def init_upload(client: Client, query: CallbackQuery):
     if not _is_admin(query.from_user):
         return
     order = int(query.data.split("_")[2])
-    raw_movie = next((m for m in RAW_MARVEL_LIST if m["order"] == order), None)
+    raw_movie = next((m for m in get_marvel_list() if m["order"] == order), None)
 
     if raw_movie:
         movie = await get_movie_by_order(order)
